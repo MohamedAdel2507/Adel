@@ -44,9 +44,10 @@ if not st.session_state.authenticated:
     
     with st.form("login_form", clear_on_submit=False):
         st.markdown("<div style='font-size: 0.82rem; font-weight: 600; color: #4a5568;'>Authorized Personnel Login</div>", unsafe_allow_html=True)
-        email_val = st.text_input("Work Email", key="login_email", placeholder="name@domain.com")
-        pwd_val   = st.text_input("Password", type="password", key="login_pwd", placeholder="••••••••")
+        email_val = st.text_input("Work Email", value="ma2572006m@gmail.com", key="login_email", placeholder="name@domain.com")
+        pwd_val   = st.text_input("Password", value="25072006", type="password", key="login_pwd", placeholder="••••••••")
         submitted = st.form_submit_button("Authenticate & Access Platform", use_container_width=True, type="primary")
+        st.caption("Pre-set credentials: `ma2572006m@gmail.com` / `25072006`")
         
         if submitted:
             if not email_val and not pwd_val:
