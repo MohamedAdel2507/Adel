@@ -30,7 +30,7 @@ def _check_credentials(email: str, password: str) -> bool:
     return clean_email == target_email and clean_password == target_password
 
 if "authenticated" not in st.session_state:
-    st.session_state.authenticated = True
+    st.session_state.authenticated = False
 
 if not st.session_state.authenticated:
     st.markdown("""
