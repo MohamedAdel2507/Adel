@@ -29,6 +29,13 @@ def _check_credentials(email: str, password: str) -> bool:
     clean_password = (str(password) if password is not None else "").strip()
     return clean_email == target_email and clean_password == target_password
 
+# Support query param logout (?logout=1 or ?reset=1) to clear stale sessions
+try:
+    if st.query_params.get("logout") in ["1", "true"] or st.query_params.get("reset") in ["1", "true"]:
+        st.session_state.authenticated = False
+except Exception:
+    pass
+
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
@@ -83,6 +90,21 @@ import plotly.graph_objects as go
 
 # Inject industrial design system
 ui.inject_custom_css()
+
+# Session info & Sign Out control
+with st.sidebar:
+    st.markdown("### 🌿 HYACINTH-X")
+    st.caption("Active Session: `ma2572006m@gmail.com`")
+    try:
+        logout_clicked = st.button("🔒 Sign Out", key="sidebar_logout_btn", width="stretch")
+    except TypeError:
+        logout_clicked = st.button("🔒 Sign Out", key="sidebar_logout_btn", use_container_width=True)
+    if logout_clicked:
+        st.session_state.authenticated = False
+        try:
+            st.rerun()
+        except AttributeError:
+            st.experimental_rerun()
 
 # ----------------- Helper Functions -----------------
 def show_df(df: pd.DataFrame) -> None:
