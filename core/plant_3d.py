@@ -353,13 +353,16 @@ def build_threejs_html(
     cutaway: bool = True,
     selected_stream_id: str = "",
     dm: Any = None,
+    inspection_mode: str = "cutaway",
 ) -> str:
-    """Generate a self-contained Three.js WebGL page with detailed industrial equipment and mass balance streams."""
+    """Generate a self-contained Three.js WebGL page with advanced industrial digital twin,
+    interactive piping, equipment inspection panels, realistic pipe racks, and simulation feedback.
+    """
 
     cutaway_js = "true" if cutaway else "false"
     meta = EQUIPMENT_METADATA.get(selected_eq_id, {})
     eq_name = meta.get("name", selected_eq_id)
-    mode_label = "Single Equipment" if view_mode == "single_equipment" else "Full Plant"
+    mode_label = "Focused Inspection" if view_mode == "single_equipment" else "Full Plant Overview"
 
     # Compute authoritative simulation streams
     all_streams = compute_all_streams(dm)
@@ -370,7 +373,9 @@ def build_threejs_html(
             "name": strm.name,
             "flow_h": f"{strm.mass_flow_kg_h:.1f} kg/h",
             "flow_d": f"{strm.mass_flow_kg_day:,.1f} kg/d",
+            "flow_val": round(float(strm.mass_flow_kg_h), 2),
             "temp": f"{strm.temp_c:.1f} °C",
+            "temp_val": round(float(strm.temp_c), 1),
             "press": f"{strm.pressure_bar:.2f} bar",
             "phase": strm.phase,
             "moist": f"{strm.moisture_pct:.1f} %",
@@ -384,10 +389,48 @@ def build_threejs_html(
     stream_data_json = json.dumps(stream_payload)
     active_stream_js = f'"{selected_stream_id}"' if selected_stream_id and selected_stream_id in stream_payload else '""'
 
-    # Energy overlay data for Three.js
-    _all_eq_energy_3d = {eid: compute_equipment_energy_balance(eid, dm) for eid in EQUIPMENT_METADATA}
-    eq_energy_colors_json = json.dumps({eid: e.color_indicator for eid, e in _all_eq_energy_3d.items()})
-    eq_energy_labels_json = json.dumps({eid: f"{e.thermal_duty_kw:.1f} kW th" for eid, e in _all_eq_energy_3d.items()})
+    # Compute authoritative simulation equipment balances and telemetry
+    all_eq_mb = {eid: compute_equipment_material_balance(eid, dm) for eid in EQUIPMENT_METADATA}
+    all_eq_eb = {eid: compute_equipment_energy_balance(eid, dm) for eid in EQUIPMENT_METADATA}
+    eq_payload = {}
+    for eid, emeta in EQUIPMENT_METADATA.items():
+        b = all_eq_mb[eid]
+        e = all_eq_eb[eid]
+        telem = extract_equipment_telemetry(eid, dm)
+        eq_payload[eid] = {
+            "id": eid,
+            "name": emeta.get("name", eid),
+            "stage": emeta.get("stage", ""),
+            "icon": emeta.get("icon", "⚙️"),
+            "status": "OPERATIONAL - STEADY STATE" if (dm and dm.completed) else "ONLINE - READY",
+            "status_color": emeta.get("status_color", "#2e7d32"),
+            "working_principle": emeta.get("working_principle", ""),
+            "internals": emeta.get("internals", []),
+            "total_in_h": f"{b.total_in_kg_h:.2f} kg/h",
+            "total_in_d": f"{b.total_in_kg_day:,.1f} kg/d",
+            "total_out_h": f"{b.total_out_kg_h:.2f} kg/h",
+            "total_out_d": f"{b.total_out_kg_day:,.1f} kg/d",
+            "closure_pct": f"{b.closure_pct:.1f}%",
+            "is_reactive": b.is_reactive,
+            "generation_h": f"{b.generation_kg_h:.2f} kg/h" if b.is_reactive else "0.00 kg/h",
+            "consumption_h": f"{b.consumption_kg_h:.2f} kg/h" if b.is_reactive else "0.00 kg/h",
+            "thermal_duty_kw": f"{e.thermal_duty_kw:.2f} kW",
+            "electric_duty_kw": f"{e.electric_duty_kw:.2f} kW",
+            "steam_h": f"{e.steam_consumption_kg_h:.2f} kg/h",
+            "energy_residual_kw": f"{e.energy_residual_kw:.3f} kW",
+            "energy_type": e.energy_type,
+            "energy_color": e.color_indicator,
+            "inlet_temp": f"{e.inlet_temp_c:.1f} °C",
+            "outlet_temp": f"{e.outlet_temp_c:.1f} °C",
+            "inflows": [{"id": s.id, "name": s.name, "flow": f"{s.mass_flow_kg_h:.1f} kg/h", "temp": f"{s.temp_c:.1f} °C"} for s in b.inflow_streams],
+            "outflows": [{"id": s.id, "name": s.name, "flow": f"{s.mass_flow_kg_h:.1f} kg/h", "temp": f"{s.temp_c:.1f} °C"} for s in b.outflow_streams],
+            "telemetry": telem.get("parameters", [])[:5],
+        }
+    equipment_data_json = json.dumps(eq_payload)
+    eq_energy_colors_json = json.dumps({eid: e.color_indicator for eid, e in all_eq_eb.items()})
+    eq_energy_labels_json = json.dumps({eid: f"{e.thermal_duty_kw:.1f} kW th" for eid, e in all_eq_eb.items()})
+
+    initial_insp_mode = inspection_mode if inspection_mode in ["solid", "cutaway", "xray", "isolated"] else ("cutaway" if cutaway else "solid")
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -395,43 +438,94 @@ def build_threejs_html(
 <meta charset="utf-8"/>
 <style>
 *{{margin:0;padding:0;box-sizing:border-box}}
-body{{background:#0a0d14;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}}
+body{{background:#0d1117;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}}
 #c{{display:block;width:100vw;height:100vh}}
-#hud{{position:fixed;top:12px;left:12px;background:rgba(10,13,20,.88);backdrop-filter:blur(8px);
-      border:1px solid rgba(99,179,237,.3);border-radius:8px;padding:9px 15px;color:#e2e8f0;font-size:12.5px;z-index:9;pointer-events:none}}
-#hud b{{color:#63b3ed;font-size:13.5px;display:block;margin-bottom:3px}}
-#btns{{position:fixed;top:12px;right:12px;display:flex;gap:6px;z-index:9}}
-.cb{{background:rgba(15,20,30,.88);border:1px solid rgba(255,255,255,.18);color:#cbd5e0;
-     padding:6px 11px;border-radius:6px;font-size:11.5px;font-weight:600;cursor:pointer;
-     backdrop-filter:blur(6px);transition:.18s}}
-.cb:hover{{background:#2b6cb0;color:#fff;border-color:#63b3ed}}
-#leg{{position:fixed;bottom:12px;right:12px;background:rgba(10,13,20,.85);border:1px solid rgba(255,255,255,.12);
-      border-radius:6px;padding:7px 12px;color:#a0aec0;font-size:11px;display:flex;flex-wrap:wrap;gap:10px 16px;max-width:380px;z-index:9;pointer-events:none}}
-.dot{{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px;vertical-align:middle}}
-#tip{{position:fixed;bottom:12px;left:12px;background:rgba(10,13,20,.82);border:1px solid rgba(255,255,255,.1);
-      border-radius:6px;padding:7px 13px;color:#718096;font-size:11px;pointer-events:none}}
-#eqlab{{position:fixed;bottom:52px;left:12px;background:rgba(43,108,176,.85);border-radius:6px;
-        padding:5px 12px;color:#fff;font-size:12.5px;font-weight:700;pointer-events:none}}
-#sc_card{{display:none;position:fixed;bottom:85px;left:12px;background:rgba(10,15,25,.94);
-          border:1px solid #38a169;border-radius:8px;padding:10px 14px;color:#e2e8f0;font-size:12px;
-          z-index:10;max-width:340px;box-shadow:0 8px 24px rgba(0,0,0,.7);backdrop-filter:blur(8px)}}
-#sc_title{{font-weight:700;color:#4ade80;font-size:13px;margin-bottom:3px}}
-#sc_flow{{font-weight:700;color:#fff;font-size:13.5px;margin-bottom:4px}}
-#sc_details{{font-size:11.5px;color:#cbd5e1;line-height:1.45}}
+#hud{{position:fixed;top:12px;left:12px;background:rgba(15,23,42,0.88);backdrop-filter:blur(10px);
+      border:1px solid rgba(56,189,248,0.3);border-radius:8px;padding:9px 15px;color:#e2e8f0;font-size:12px;z-index:9;pointer-events:none;box-shadow:0 8px 20px rgba(0,0,0,0.4)}}
+#hud b{{color:#38bdf8;font-size:13.5px;display:flex;align-items:center;gap:6px;margin-bottom:3px}}
+#hud .status-tag{{display:inline-block;padding:2px 6px;border-radius:4px;font-size:10px;font-weight:700;background:rgba(34,197,94,0.2);color:#4ade80;border:1px solid rgba(34,197,94,0.4);margin-left:6px}}
+#hudtxt{{color:#cbd5e1;font-size:11.5px}}
+
+#top_bar{{position:fixed;top:12px;right:12px;display:flex;flex-direction:column;align-items:flex-end;gap:8px;z-index:9}}
+.btn-group{{display:flex;gap:5px;background:rgba(15,23,42,0.85);backdrop-filter:blur(8px);padding:4px 6px;border-radius:8px;border:1px solid rgba(255,255,255,0.12);box-shadow:0 4px 12px rgba(0,0,0,0.3)}}
+.cb{{background:rgba(30,41,59,0.8);border:1px solid rgba(255,255,255,0.14);color:#cbd5e1;
+     padding:5px 10px;border-radius:5px;font-size:11px;font-weight:600;cursor:pointer;
+     transition:all 0.16s ease;display:inline-flex;align-items:center;gap:4px}}
+.cb:hover{{background:#0284c7;color:#fff;border-color:#38bdf8;box-shadow:0 0 8px rgba(56,189,248,0.4)}}
+.cb.active{{background:#0369a1;color:#fff;border-color:#38bdf8}}
+
+#leg{{position:fixed;bottom:12px;right:12px;background:rgba(15,23,42,0.88);backdrop-filter:blur(8px);
+      border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:8px 14px;color:#94a3b8;font-size:11px;
+      display:flex;flex-wrap:wrap;gap:8px 14px;max-width:440px;z-index:9;pointer-events:none;box-shadow:0 6px 18px rgba(0,0,0,0.35)}}
+.dot{{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:5px;vertical-align:middle}}
+
+#tip{{position:fixed;bottom:12px;left:12px;background:rgba(15,23,42,0.85);backdrop-filter:blur(6px);
+      border:1px solid rgba(255,255,255,0.1);border-radius:6px;padding:6px 12px;color:#94a3b8;font-size:11px;pointer-events:none}}
+
+#hover_tip{{display:none;position:fixed;background:rgba(15,23,42,0.92);backdrop-filter:blur(6px);
+            border:1px solid #38bdf8;border-radius:6px;padding:5px 10px;color:#f8fafc;font-size:11px;
+            pointer-events:none;z-index:20;box-shadow:0 4px 14px rgba(0,0,0,0.5)}}
+
+#eq_card{{display:none;position:fixed;top:80px;left:12px;background:rgba(15,23,42,0.94);backdrop-filter:blur(10px);
+          border:1px solid rgba(56,189,248,0.4);border-radius:10px;padding:12px 16px;color:#e2e8f0;font-size:12px;
+          z-index:15;width:340px;max-height:85vh;overflow-y:auto;box-shadow:0 12px 30px rgba(0,0,0,0.65)}}
+
+#sc_card{{display:none;position:fixed;bottom:75px;left:12px;background:rgba(15,23,42,0.94);backdrop-filter:blur(10px);
+          border:1px solid #10b981;border-radius:10px;padding:12px 16px;color:#e2e8f0;font-size:12px;
+          z-index:15;max-width:360px;box-shadow:0 10px 28px rgba(0,0,0,0.65)}}
+#sc_title{{font-weight:800;color:#34d399;font-size:13px;margin-bottom:3px;display:flex;justify-content:space-between;align-items:center}}
+#sc_flow{{font-weight:700;color:#ffffff;font-size:14px;margin-bottom:6px}}
+#sc_details{{font-size:11.5px;color:#cbd5e1;line-height:1.5}}
+
+.sc-badge{{display:inline-block;padding:2px 6px;border-radius:4px;font-size:10.5px;font-weight:700}}
+.sc-in{{background:rgba(14,165,233,0.15);color:#38bdf8;border:1px solid rgba(14,165,233,0.3)}}
+.sc-out{{background:rgba(245,158,11,0.15);color:#fbbf24;border:1px solid rgba(245,158,11,0.3)}}
+
+.cb-mini{{background:rgba(30,41,59,0.9);border:1px solid rgba(255,255,255,0.15);color:#cbd5e1;
+          padding:4px 8px;border-radius:4px;font-size:10.5px;font-weight:600;cursor:pointer;transition:all 0.15s}}
+.cb-mini:hover{{background:#0284c7;color:#fff;border-color:#38bdf8}}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hud"><b>🏭 HYACINTH-X Industrial Digital Twin</b>
-<span id="hudtxt">{selected_eq_id} · {eq_name} · {mode_label}</span></div>
-<div id="btns">
-  <button id="btn-iso" class="cb" onclick="window.camPreset && window.camPreset('iso')">📐 Isometric</button>
-  <button id="btn-front" class="cb" onclick="window.camPreset && window.camPreset('front')">👁 Front</button>
-  <button id="btn-top" class="cb" onclick="window.camPreset && window.camPreset('top')">⬆ Plan</button>
-  <button id="btn-sel" class="cb" onclick="window.camPreset && window.camPreset('sel')">🔍 Focus {selected_eq_id}</button>
+
+<div id="hud">
+  <b>🏭 HYACINTH-X Industrial Digital Twin <span class="status-tag">● ONLINE 100%</span></b>
+  <span id="hudtxt">{selected_eq_id} · {eq_name} · {mode_label}</span>
 </div>
+
+<div id="top_bar">
+  <!-- Camera Controls -->
+  <div class="btn-group">
+    <button id="btn-iso" class="cb" title="Isometric Plant View">📐 Isometric</button>
+    <button id="btn-front" class="cb" title="Front Elevation View">👁 Front</button>
+    <button id="btn-side" class="cb" title="Side Profile Corridor View">➡️ Side</button>
+    <button id="btn-top" class="cb" title="Top Plan Layout View">⬆ Plan</button>
+    <button id="btn-sel" class="cb" title="Focus Active Equipment">🔍 Focus {selected_eq_id}</button>
+    <button id="btn-reset" class="cb" title="Reset Camera View">🔄 Reset</button>
+  </div>
+
+  <!-- Inspection Modes -->
+  <div class="btn-group">
+    <span style="font-size:10px;font-weight:700;color:#94a3b8;display:flex;align-items:center;padding:0 4px">INSPECT:</span>
+    <button id="btn-m-solid" class="cb" onclick="window.applyInspectionMode('solid')">🏢 Solid</button>
+    <button id="btn-m-cut" class="cb active" onclick="window.applyInspectionMode('cutaway')">✂️ Cutaway</button>
+    <button id="btn-m-xray" class="cb" onclick="window.applyInspectionMode('xray')">👁️‍🗨️ X-Ray</button>
+    <button id="btn-m-iso" class="cb" onclick="window.applyInspectionMode('isolated')">🎯 Isolate</button>
+  </div>
+
+  <!-- Visualization Modes -->
+  <div class="btn-group">
+    <span style="font-size:10px;font-weight:700;color:#94a3b8;display:flex;align-items:center;padding:0 4px">MODE:</span>
+    <button id="btn-v-plant" class="cb active" onclick="window.setVizMode('plant')">🏭 Plant</button>
+    <button id="btn-v-mass" class="cb" onclick="window.setVizMode('mass')">⚖️ Mass</button>
+    <button id="btn-v-energy" class="cb" onclick="window.setVizMode('energy')">⚡ Energy</button>
+    <button id="btn-v-comb" class="cb" onclick="window.setVizMode('combined')">🔄 Combined</button>
+  </div>
+</div>
+
 <div id="leg">
   <span><span class="dot" style="background:#2e7d32"></span>Biomass/Slurry</span>
   <span><span class="dot" style="background:#0288d1"></span>Process Water</span>
@@ -442,29 +536,55 @@ body{{background:#0a0d14;overflow:hidden;font-family:-apple-system,BlinkMacSyste
   <span><span class="dot" style="background:#eab308"></span>Fuel Ethanol &gt;99%</span>
   <span><span class="dot" style="background:#78350f"></span>Residue Cake</span>
 </div>
-<div id="tip">🖱 Rotate: left-drag · Pan: right-drag · Zoom: scroll · Click pipe for stream info</div>
-<div id="eqlab">Cutaway: {'ON' if cutaway else 'OFF'}</div>
+
+<div id="tip">🖱 Rotate: left-drag · Pan: right-drag · Zoom: scroll · Click equipment or pipe for inspection · Floating tags click-to-focus</div>
+<div id="hover_tip"></div>
+<div id="eq_card"></div>
 <div id="sc_card">
-  <div id="sc_title">STREAM DATA</div>
+  <div id="sc_title">
+    <span>STREAM DATA</span>
+    <button onclick="window.closeScCard()" style="background:transparent;border:none;color:#94a3b8;font-size:16px;cursor:pointer;padding:0 4px">&times;</button>
+  </div>
   <div id="sc_flow"></div>
   <div id="sc_details"></div>
-</div>
-<div id="viz_panel" style="position:fixed;top:60px;right:12px;background:rgba(10,13,20,.88);backdrop-filter:blur(8px);border:1px solid rgba(99,179,237,.3);border-radius:8px;padding:8px 12px;z-index:9;font-size:11.5px;color:#cbd5e0">
-  <div style="font-weight:700;color:#63b3ed;margin-bottom:5px;font-size:11px">VISUALIZATION MODE</div>
-  <label style="display:block;cursor:pointer;margin-bottom:3px"><input type="radio" name="vizmode" value="plant" checked onchange="setVizMode(this.value)" style="margin-right:4px">🏭 Plant</label>
-  <label style="display:block;cursor:pointer;margin-bottom:3px"><input type="radio" name="vizmode" value="mass" onchange="setVizMode(this.value)" style="margin-right:4px">⚖️ Mass</label>
-  <label style="display:block;cursor:pointer;margin-bottom:3px"><input type="radio" name="vizmode" value="energy" onchange="setVizMode(this.value)" style="margin-right:4px">⚡ Energy</label>
-  <label style="display:block;cursor:pointer"><input type="radio" name="vizmode" value="combined" onchange="setVizMode(this.value)" style="margin-right:4px">🔄 Combined</label>
 </div>
 
 <script>
 (function(){{
-// ─── ENERGY OVERLAY DATA ────────────────────────────────────────────────────
+// ─── AUTHENTIC SIMULATION PAYLOADS ──────────────────────────────────────────
 const EQ_ENERGY_COLORS = {eq_energy_colors_json};
 const EQ_ENERGY_LABELS = {eq_energy_labels_json};
 const STREAM_DATA = {stream_data_json};
+const EQUIPMENT_DATA = {equipment_data_json};
+
 let currentVizMode = 'plant';
-// ─── RENDERER SETUP ──────────────────────────────────────────────────────
+let currentInspMode = '{initial_insp_mode}';
+let selectedEqId = "{selected_eq_id}";
+const isSingle = ("{view_mode}" === "single_equipment");
+
+// Global card helpers
+window.closeEqCard = function(){{
+  const c = document.getElementById('eq_card');
+  if(c) c.style.display = 'none';
+}};
+window.closeScCard = function(){{
+  const c = document.getElementById('sc_card');
+  if(c) c.style.display = 'none';
+}};
+window.focusCurrentEq = function(){{
+  window.camPreset('focus', selectedEqId);
+}};
+window.isolateCurrentEq = function(){{
+  window.applyInspectionMode('isolated', selectedEqId);
+}};
+window.cutawayCurrentEq = function(){{
+  window.applyInspectionMode('cutaway', selectedEqId);
+}};
+window.solidCurrentEq = function(){{
+  window.applyInspectionMode('solid', selectedEqId);
+}};
+
+// ─── RENDERER SETUP ─────────────────────────────────────────────────────────
 const canvas = document.getElementById('c');
 const getW = () => canvas.clientWidth || window.innerWidth || 800;
 const getH = () => canvas.clientHeight || window.innerHeight || 600;
@@ -476,83 +596,79 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputEncoding = THREE.sRGBEncoding;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.2;
+renderer.toneMappingExposure = 1.25;
 
-// ─── SCENE & CAMERA ──────────────────────────────────────────────────────
+// ─── SCENE & CAMERA ─────────────────────────────────────────────────────────
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x111827);
-scene.fog = new THREE.Fog(0x111827, 90, 240);
+scene.background = new THREE.Color(0x0f172a);
+scene.fog = new THREE.Fog(0x0f172a, 95, 260);
 
 const initW = getW(), initH = getH();
 const aspect = (initW > 0 && initH > 0) ? (initW / initH) : (16 / 9);
 const camera = new THREE.PerspectiveCamera(42, aspect, 0.1, 1000);
-camera.position.set(0, 25, 50);
+camera.position.set(28, 32, 45);
 
 const controls = new THREE.OrbitControls(camera, canvas);
 controls.enableDamping = true;
-controls.dampingFactor = 0.06;
+controls.dampingFactor = 0.05;
 controls.minPolarAngle = 0;
 controls.maxPolarAngle = Math.PI * 0.88;
 controls.minDistance = 2;
-controls.maxDistance = 250;
+controls.maxDistance = 260;
 
-// ─── ENVIRONMENT / LIGHTING ───────────────────────────────────────────────
+// ─── ENVIRONMENT & LIGHTING ─────────────────────────────────────────────────
 scene.add(new THREE.AmbientLight(0xffffff, 0.75));
 const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 1.2);
-hemiLight.position.set(0, 60, 0);
+hemiLight.position.set(0, 65, 0);
 scene.add(hemiLight);
 
-// Key light – warm overhead
-const keyLight = new THREE.DirectionalLight(0xfff7ed, 1.8);
-keyLight.position.set(25, 45, 30);
+const keyLight = new THREE.DirectionalLight(0xfff7ed, 1.85);
+keyLight.position.set(25, 48, 32);
 keyLight.castShadow = true;
 keyLight.shadow.mapSize.set(2048, 2048);
 keyLight.shadow.camera.near = 2;
-keyLight.shadow.camera.far = 180;
-keyLight.shadow.camera.left = keyLight.shadow.camera.bottom = -70;
-keyLight.shadow.camera.right = keyLight.shadow.camera.top = 70;
+keyLight.shadow.camera.far = 190;
+keyLight.shadow.camera.left = keyLight.shadow.camera.bottom = -75;
+keyLight.shadow.camera.right = keyLight.shadow.camera.top = 75;
 scene.add(keyLight);
 
-// Fill light – cool blue side
-const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.9);
-fillLight.position.set(-35, 25, -25);
+const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.95);
+fillLight.position.set(-35, 26, -26);
 scene.add(fillLight);
 
-// Back rim
-const rimLight = new THREE.DirectionalLight(0xfef08a, 0.6);
-rimLight.position.set(5, 15, -45);
+const rimLight = new THREE.DirectionalLight(0xfef08a, 0.65);
+rimLight.position.set(5, 18, -48);
 scene.add(rimLight);
 
-// ─── GROUND PLANE ─────────────────────────────────────────────────────────
-const groundMat = new THREE.MeshStandardMaterial({{color:0x1e293b, roughness:0.85, metalness:0.1}});
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(200, 120), groundMat);
+// ─── GROUND PLANE & MODULAR INDUSTRIAL GRID ─────────────────────────────────
+const groundMat = new THREE.MeshStandardMaterial({{color:0x1e293b, roughness:0.85, metalness:0.12}});
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(220, 130), groundMat);
 ground.rotation.x = -Math.PI / 2;
 ground.position.y = -0.05;
 ground.receiveShadow = true;
 scene.add(ground);
 
-// Grid overlay
-const grid = new THREE.GridHelper(200, 100, 0x3b82f6, 0x334155);
+const grid = new THREE.GridHelper(220, 110, 0x0284c7, 0x334155);
 grid.position.y = 0;
 scene.add(grid);
 
-// Safety walkway stripes
-function stripe(x1, z1, x2, z2){{
+function stripe(x1, z1, x2, z2, col=0xfacc15){{
   const len = Math.hypot(x2 - x1, z2 - z1);
   const ang = Math.atan2(z2 - z1, x2 - x1);
   const m = new THREE.Mesh(
-    new THREE.PlaneGeometry(len, 0.3),
-    new THREE.MeshBasicMaterial({{color:0xfacc15, depthWrite:false}})
+    new THREE.PlaneGeometry(len, 0.35),
+    new THREE.MeshBasicMaterial({{color:col, depthWrite:false}})
   );
   m.rotation.x = -Math.PI / 2;
   m.rotation.z = -ang;
   m.position.set((x1 + x2) / 2, 0.01, (z1 + z2) / 2);
   scene.add(m);
 }}
-stripe(-38, 8, 22, 8); stripe(-38, -8, 22, -8);
-stripe(-38, 24, 22, 24); stripe(-38, -24, 22, -24);
+stripe(-38, 9, 22, 9, 0xfacc15); stripe(-38, -9, 22, -9, 0xfacc15);
+stripe(-38, 26, 22, 26, 0xfacc15); stripe(-38, -26, 22, -26, 0xfacc15);
+stripe(-38, 0, -38, 26, 0x38bdf8); stripe(22, 0, 22, 26, 0x38bdf8);
 
-// ─── PBR MATERIAL LIBRARY (All with DoubleSide for cutaways) ─────────────
+// ─── PBR MATERIAL LIBRARY ───────────────────────────────────────────────────
 const M = {{
   ss316    : new THREE.MeshStandardMaterial({{color:0xd1d5db, metalness:0.85, roughness:0.22, side:THREE.DoubleSide}}),
   ssBrushed: new THREE.MeshStandardMaterial({{color:0x9ca3af, metalness:0.80, roughness:0.35, side:THREE.DoubleSide}}),
@@ -560,20 +676,27 @@ const M = {{
   ci       : new THREE.MeshStandardMaterial({{color:0x374151, metalness:0.60, roughness:0.60, side:THREE.DoubleSide}}),
   insul    : new THREE.MeshStandardMaterial({{color:0xd4c5a9, metalness:0.10, roughness:0.85, side:THREE.DoubleSide}}),
   copper   : new THREE.MeshStandardMaterial({{color:0xd97706, metalness:0.85, roughness:0.28, side:THREE.DoubleSide}}),
-  yellow   : new THREE.MeshStandardMaterial({{color:0xeab308, metalness:0.30, roughness:0.45, side:THREE.DoubleSide}}),
+  yellow   : new THREE.MeshStandardMaterial({{color:0xeab308, metalness:0.35, roughness:0.40, side:THREE.DoubleSide}}),
   blue     : new THREE.MeshStandardMaterial({{color:0x2563eb, metalness:0.55, roughness:0.35, side:THREE.DoubleSide}}),
   red      : new THREE.MeshStandardMaterial({{color:0xdc2626, metalness:0.55, roughness:0.40, side:THREE.DoubleSide}}),
   conc     : new THREE.MeshStandardMaterial({{color:0x475569, roughness:0.95, metalness:0.05, side:THREE.DoubleSide}}),
+  rack     : new THREE.MeshStandardMaterial({{color:0x475569, metalness:0.75, roughness:0.45, side:THREE.DoubleSide}}),
+  valveRed : new THREE.MeshStandardMaterial({{color:0xef4444, metalness:0.65, roughness:0.35, side:THREE.DoubleSide}}),
+  valveGreen: new THREE.MeshStandardMaterial({{color:0x16a34a, metalness:0.65, roughness:0.35, side:THREE.DoubleSide}}),
+  gaugeFace: new THREE.MeshStandardMaterial({{color:0xf8fafc, roughness:0.8, metalness:0.1}}),
   glass    : new THREE.MeshPhysicalMaterial({{
-    color:0x93c5fd, transparent:true, opacity:0.35,
-    roughness:0.1, metalness:0.1, transmission:0.75,
+    color:0x93c5fd, transparent:true, opacity:0.28,
+    roughness:0.1, metalness:0.1, transmission:0.82,
     ior:1.45, depthWrite:false, side:THREE.DoubleSide
   }}),
   highlight: new THREE.MeshStandardMaterial({{
-    color:0x10b981, emissive:0x059669, emissiveIntensity:0.55,
+    color:0x10b981, emissive:0x059669, emissiveIntensity:0.65,
     metalness:0.75, roughness:0.22, side:THREE.DoubleSide
   }}),
-  // per-unit accent colours (DoubleSide ensures inner chamber is always visible)
+  hover: new THREE.MeshStandardMaterial({{
+    color:0x38bdf8, emissive:0x0284c7, emissiveIntensity:0.55,
+    metalness:0.75, roughness:0.22, side:THREE.DoubleSide
+  }}),
   T101col  : new THREE.MeshStandardMaterial({{color:0x15803d, metalness:0.75, roughness:0.30, side:THREE.DoubleSide}}),
   D101col  : new THREE.MeshStandardMaterial({{color:0xb45309, metalness:0.70, roughness:0.35, side:THREE.DoubleSide}}),
   M101col  : new THREE.MeshStandardMaterial({{color:0x334155, metalness:0.72, roughness:0.42, side:THREE.DoubleSide}}),
@@ -588,14 +711,12 @@ const M = {{
 
 const isCut = {cutaway_js};
 const selId = "{selected_eq_id}";
-const isSingle = ("{view_mode}" === "single_equipment");
 
 function selMat(id, base){{ return selId===id ? M.highlight : base; }}
-// Cutaway angles: Generates 270 deg of cylinder, leaving a 90 deg front-right window
-const CW = Math.PI * 0.5;  // cutaway phi start (opens directly toward isometric/front view)
-const CL = Math.PI * 1.5;  // 270 deg arc leaves front viewing quadrant open
-const FW = 0;              // full phi start
-const FL = Math.PI * 2;    // full 360 deg
+const CW = Math.PI * 0.5;
+const CL = Math.PI * 1.5;
+const FW = 0;
+const FL = Math.PI * 2;
 
 function cylMat(id, base){{
   if(selId===id && !isCut) return M.highlight;
@@ -603,7 +724,7 @@ function cylMat(id, base){{
 }}
 function phi(open){{ return open&&isCut ? [CW,CL] : [FW,FL]; }}
 
-// ─── GEOMETRY HELPERS ─────────────────────────────────────────────────────
+// ─── GEOMETRY HELPERS ───────────────────────────────────────────────────────
 function add(parent,geo,mat,px=0,py=0,pz=0,rx=0,ry=0,rz=0){{
   const m=new THREE.Mesh(geo,mat);
   m.position.set(px,py,pz); m.rotation.set(rx,ry,rz);
@@ -619,11 +740,11 @@ function box(w,h,d){{return new THREE.BoxGeometry(w,h,d);}}
 function cone(r,h,s=20){{return new THREE.ConeGeometry(r,h,s);}}
 function torus(R,r,s=8,t=24){{return new THREE.TorusGeometry(R,r,s,t);}}
 
-// Concrete pad
 function pad(parent,w,d,h,x=0,z=0){{
   add(parent,box(w,h,d),M.conc, x,h/2,z);
+  add(parent,box(w+0.04,0.06,d+0.04),M.yellow, x,h-0.03,z);
 }}
-// Flanged nozzle stub
+
 function nozzle(parent,r,len,px,py,pz,axis='x'){{
   const g=new THREE.Group(); g.position.set(px,py,pz);
   const pipe=new THREE.Mesh(cyl(r,len),M.ss316); pipe.castShadow=true;
@@ -634,37 +755,172 @@ function nozzle(parent,r,len,px,py,pz,axis='x'){{
   else {{fl.position.y=len; pipe.position.y=len/2;}}
   g.add(pipe); g.add(fl); parent.add(g); return g;
 }}
-// Motor + gearbox on top of a vessel
+
 function motorDrive(parent,cx,cy,cz,s=1){{
   const g=new THREE.Group(); g.position.set(cx,cy,cz);
-  add(g,box(0.8*s,0.55*s,0.8*s),M.ci,0,0.275*s,0);        // gearbox housing
-  add(g,cyl(0.38*s,1.2*s),M.blue,0,0.55*s+0.6*s,0);        // motor body
-  add(g,cyl(0.40*s,0.22*s),M.cs,0,0.55*s+1.2*s+0.11*s,0);  // fan cowl
-  add(g,box(0.22*s,0.28*s,0.22*s),M.yellow,0.42*s,0.55*s+0.5*s,0); // JBox
-  add(g,cyl(0.09*s,0.4*s),M.ss316,0,0,0);                   // output shaft stub
-  parent.add(g); return g;
-}}
-// Centrifugal pump skid
-function pump(parent,px,py,pz,ry=0){{
-  const g=new THREE.Group(); g.position.set(px,py,pz); g.rotation.y=ry;
-  add(g,box(1.2,0.12,0.75),M.ci,0,0.06,0);           // base plate
-  add(g,cyl(0.20,0.55,16),M.blue,  -0.28,0.28+0.275, 0,0,0,Math.PI/2); // motor
-  add(g,cyl(0.24,0.22,16),M.red,    0.24,0.28,0, Math.PI/2,0,0);       // volute
-  add(g,cyl(0.075,0.32,12),M.cs,    0.24,0.50,0);                      // discharge
+  add(g,box(0.8*s,0.55*s,0.8*s),M.ci,0,0.275*s,0);
+  add(g,cyl(0.38*s,1.2*s),M.blue,0,0.55*s+0.6*s,0);
+  add(g,cyl(0.40*s,0.22*s),M.cs,0,0.55*s+1.2*s+0.11*s,0);
+  add(g,box(0.22*s,0.28*s,0.22*s),M.yellow,0.42*s,0.55*s+0.5*s,0);
+  add(g,cyl(0.09*s,0.4*s),M.ss316,0,0,0);
   parent.add(g); return g;
 }}
 
-// ─── EQUIPMENT CONTAINERS & ANIMATION ────────────────────────────────────
+function pump(parent,px,py,pz,ry=0){{
+  const g=new THREE.Group(); g.position.set(px,py,pz); g.rotation.y=ry;
+  add(g,box(1.2,0.12,0.75),M.ci,0,0.06,0);
+  add(g,cyl(0.20,0.55,16),M.blue,  -0.28,0.28+0.275, 0,0,0,Math.PI/2);
+  add(g,cyl(0.24,0.22,16),M.red,    0.24,0.28,0, Math.PI/2,0,0);
+  add(g,cyl(0.075,0.32,12),M.cs,    0.24,0.50,0);
+  valveGate(g, 0.24, 0.70, 0, 0, 0, 0, 0.55);
+  instrumentGauge(g, 0.24, 0.90, 0, 'z', 0.6);
+  parent.add(g); return g;
+}}
+
+function valveGate(parent,px,py,pz,rx=0,ry=0,rz=0,scale=1){{
+  const g=new THREE.Group(); g.position.set(px,py,pz); g.rotation.set(rx,ry,rz); g.scale.setScalar(scale);
+  add(g,box(0.28,0.26,0.22),M.ci,0,0,0);
+  add(g,cyl(0.22,0.05,16),M.cs,-0.14,0,0, 0,0,Math.PI/2);
+  add(g,cyl(0.22,0.05,16),M.cs, 0.14,0,0, 0,0,Math.PI/2);
+  add(g,cyl(0.10,0.16,16),M.ci,0,0.18,0);
+  add(g,cyl(0.025,0.30,12),M.ss316,0,0.28,0);
+  add(g,torus(0.18,0.024,8,20),M.valveRed,0,0.42,0, Math.PI/2,0,0);
+  add(g,box(0.34,0.02,0.02),M.valveRed,0,0.42,0);
+  add(g,box(0.02,0.02,0.34),M.valveRed,0,0.42,0);
+  parent.add(g); return g;
+}}
+
+function valveControl(parent,px,py,pz,rx=0,ry=0,rz=0,scale=1){{
+  const g=new THREE.Group(); g.position.set(px,py,pz); g.rotation.set(rx,ry,rz); g.scale.setScalar(scale);
+  add(g,box(0.32,0.28,0.24),M.ci,0,0,0);
+  add(g,cyl(0.24,0.06,16),M.cs,-0.16,0,0, 0,0,Math.PI/2);
+  add(g,cyl(0.24,0.06,16),M.cs, 0.16,0,0, 0,0,Math.PI/2);
+  for(let yx of [-0.08,0.08]) add(g,cyl(0.02,0.28,8),M.ss316,yx,0.22,0);
+  add(g,cyl(0.32,0.14,24),M.valveGreen,0,0.42,0);
+  add(g,sphere(0.32,0,Math.PI*2,0,Math.PI/2,24),M.valveGreen,0,0.49,0);
+  add(g,box(0.14,0.18,0.12),M.yellow,0.15,0.26,0);
+  parent.add(g); return g;
+}}
+
+function instrumentGauge(parent,px,py,pz,dir='y',scale=1){{
+  const g=new THREE.Group(); g.position.set(px,py,pz); g.scale.setScalar(scale);
+  add(g,cyl(0.02,0.24,12),M.ss316,0,0.12,0);
+  add(g,cyl(0.18,0.06,24),M.ss316,0,0.28,0, Math.PI/2,0,0);
+  add(g,cyl(0.17,0.01,24),M.gaugeFace,0,0.28,0.032, Math.PI/2,0,0);
+  const needle=add(g,box(0.012,0.12,0.005),M.red,0.02,0.31,0.038); needle.rotation.z=-0.6;
+  add(g,cyl(0.175,0.008,24),M.glass,0,0.28,0.042, Math.PI/2,0,0);
+  if(dir==='x') g.rotation.y=-Math.PI/2;
+  else if(dir==='-x') g.rotation.y=Math.PI/2;
+  else if(dir==='z') g.rotation.y=0;
+  else if(dir==='-z') g.rotation.y=Math.PI;
+  parent.add(g); return g;
+}}
+
+// ─── OVERHEAD STRUCTURAL STEEL PIPE RACK ────────────────────────────────────
+function buildPipeRack(parent){{
+  const rackGrp = new THREE.Group();
+  rackGrp.name = 'StructuralPipeRack';
+  const beamMat = M.rack;
+  const colX = [-28, -18, -8, 2, 13];
+  const zA = 7.6, zB = 10.4;
+  const beamY1 = 3.8, beamY2 = 5.2;
+
+  colX.forEach(function(x) {{
+    [zA, zB].forEach(function(z) {{
+      add(rackGrp, box(0.7, 0.4, 0.7), M.conc, x, 0.2, z);
+      add(rackGrp, cyl(0.18, 0.6, 16), M.yellow, x, 0.5, z);
+      add(rackGrp, box(0.24, beamY2, 0.24), beamMat, x, beamY2/2 + 0.4, z);
+      add(rackGrp, box(0.45, 0.04, 0.45), M.cs, x, 0.42, z);
+    }});
+    add(rackGrp, box(0.20, 0.22, (zB - zA) + 0.3), beamMat, x, beamY1, (zA + zB)/2);
+    add(rackGrp, box(0.20, 0.22, (zB - zA) + 0.3), beamMat, x, beamY2, (zA + zB)/2);
+    const braceLen = Math.hypot(zB - zA, beamY2 - beamY1);
+    const braceAng = Math.atan2(beamY2 - beamY1, zB - zA);
+    const b1 = add(rackGrp, box(0.06, braceLen, 0.06), beamMat, x, (beamY1 + beamY2)/2, (zA + zB)/2);
+    b1.rotation.x = braceAng;
+    const b2 = add(rackGrp, box(0.06, braceLen, 0.06), beamMat, x, (beamY1 + beamY2)/2, (zA + zB)/2);
+    b2.rotation.x = -braceAng;
+  }});
+
+  for(let i = 0; i < colX.length - 1; i++){{
+    const x1 = colX[i], x2 = colX[i+1];
+    const span = x2 - x1;
+    const midX = (x1 + x2)/2;
+    [zA, zB].forEach(function(z) {{
+      add(rackGrp, box(span, 0.20, 0.16), beamMat, midX, beamY1, z);
+      add(rackGrp, box(span, 0.20, 0.16), beamMat, midX, beamY2, z);
+    }});
+    for(let k = 1; k <= 3; k++){{
+      const barX = x1 + span * (k / 4);
+      add(rackGrp, box(0.10, 0.12, (zB - zA)), M.cs, barX, beamY1 + 0.12, (zA + zB)/2);
+    }}
+  }}
+
+  const totalSpan = colX[colX.length - 1] - colX[0] + 4;
+  const midTotalX = (colX[colX.length - 1] + colX[0])/2;
+  add(rackGrp, box(totalSpan, 0.10, 0.8), M.ssBrushed, midTotalX, beamY2 + 0.15, zB - 0.4);
+  for(let c = -0.25; c <= 0.25; c += 0.12){{
+    add(rackGrp, cyl(0.025, totalSpan, 12), M.cs, midTotalX, beamY2 + 0.22, (zB - 0.4) + c, 0, 0, Math.PI/2);
+  }}
+  add(rackGrp, cyl(0.15, totalSpan, 16), M.insul, midTotalX, beamY2 + 0.35, zA + 0.4, 0, 0, Math.PI/2);
+  for(let bx = colX[0]; bx <= colX[colX.length - 1]; bx += 6){{
+    add(rackGrp, cyl(0.165, 0.18, 16), M.yellow, bx, beamY2 + 0.35, zA + 0.4, 0, 0, Math.PI/2);
+  }}
+  add(rackGrp, cyl(0.13, totalSpan, 16), M.blue, midTotalX, beamY2 + 0.32, (zA + zB)/2, 0, 0, Math.PI/2);
+
+  parent.add(rackGrp);
+  return rackGrp;
+}}
+
+// ─── 3D FLOATING EQUIPMENT BILLBOARDS ───────────────────────────────────────
+const billboardSprites = [];
+function createEquipmentBillboard(eid, meta, px, py, pz){{
+  const cv = document.createElement('canvas');
+  cv.width = 256; cv.height = 96;
+  const ctx = cv.getContext('2d');
+
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 4;
+  const r = 24, w = 248, h = 88, x = 4, y = 4;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#22c55e';
+  ctx.beginPath();
+  ctx.arc(28, 48, 10, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText((meta.icon || '⚙️') + ' ' + eid, 46, 48);
+
+  const texture = new THREE.CanvasTexture(cv);
+  const mat = new THREE.SpriteMaterial({{map: texture, depthTest: false, depthWrite: false}});
+  const sprite = new THREE.Sprite(mat);
+  sprite.position.set(px, py, pz);
+  sprite.scale.set(3.4, 1.3, 1.0);
+  sprite.userData = {{ eq_id: eid, isBillboard: true }};
+  scene.add(sprite);
+  billboardSprites.push(sprite);
+  return sprite;
+}}
+
+// ─── EQUIPMENT CONTAINERS & ANIMATION ────────────────────────────────────────
 const plantGrp = new THREE.Group();
 scene.add(plantGrp);
 const eqObjs = {{}};
 const animFns = [];
 
-// ══════════════════════════════════════════════════════════════════════════
-// 1. T-101  INDUSTRIAL BIOMASS WASHING TANK
-//    Stainless vessel elevated on 4 legs, inverted cone bottom,
-//    dual-tier impeller, spray ring, 4 baffles.
-// ══════════════════════════════════════════════════════════════════════════
 function buildT101(ox,oz){{
   const g=new THREE.Group(); g.name='T-101'; g.position.set(ox,0,oz);
   const col=selMat('T-101',M.T101col);
@@ -1762,6 +2018,10 @@ function buildV101(ox,oz){{
   plantGrp.add(g); eqObjs['V-101']=g; return g;
 }}
 
+
+
+
+
 // ─── BUILD ALL EQUIPMENT (PFD LAYOUT) ─────────────────────────────────────
 buildT101(-30, 0);
 buildD101(-20, 0);
@@ -1783,18 +2043,36 @@ pump(plantGrp, 14.5,0.3,9.0,Math.PI/2);
 pump(plantGrp,  8.0,0.3,18.0,0);
 pump(plantGrp, -2.0,0.3,18.0,0);
 
-// ─── TAG EQUIPMENT MESHES FOR ENERGY OVERLAY ──────────────────────────────
-Object.entries(eqObjs).forEach(function([eid, grp]) {{
+// Build Overhead Structural Steel Pipe Rack
+buildPipeRack(plantGrp);
+
+// Tag equipment meshes & create 3D floating billboards
+Object.entries(eqObjs).forEach(function(entry) {{
+  const eid = entry[0];
+  const grp = entry[1];
+  const meta = EQUIPMENT_DATA[eid] || {{}};
+  const bbox = new THREE.Box3().setFromObject(grp);
+  const ctr = bbox.getCenter(new THREE.Vector3());
+
   grp.traverse(function(obj) {{
-    if (obj.isMesh) obj.userData.eq_id = eid;
+    if (obj.isMesh) {{
+      obj.userData.eq_id = eid;
+      if (!obj.userData.baseMaterial) obj.userData.baseMaterial = obj.material;
+    }}
   }});
+
+  createEquipmentBillboard(eid, meta, ctr.x, bbox.max.y + 1.25, ctr.z);
+
+  const light = new THREE.PointLight(0x60a5fa, 0.95, 9);
+  light.position.set(ctr.x, bbox.max.y + 0.5, ctr.z);
+  scene.add(light);
 }});
 
-// ─── PROCESS PIPING & MASS BALANCE STREAMS ───────────────────────────────
+// ─── PROCESS PIPING & DYNAMIC STREAM SIMULATION ─────────────────────────────
 const streamMeta = STREAM_DATA;
 const activeStreamId = {active_stream_js};
 
-const pipeDefs=[
+const pipeDefs = [
   {{ id:'S-01', name:'Raw Feedstock', src:'Feed', tgt:'T-101', col:0x2e7d32, r:0.16, pts:[[-36,2.5,0],[-30,2.5,0]] }},
   {{ id:'S-W1', name:'Washing Water Inflow', src:'Water', tgt:'T-101', col:0x0288d1, r:0.11, pts:[[-30,6.2,0],[-30,4.2,0]] }},
   {{ id:'S-W2', name:'Wash Effluent Wastewater', src:'T-101', tgt:'Waste', col:0x64748b, r:0.12, pts:[[-30,0.4,0],[-30,0.4,-6]] }},
@@ -1809,7 +2087,7 @@ const pipeDefs=[
   {{ id:'S-H2C', name:'Jacket Steam Condensate', src:'R-101', tgt:'Condensate', col:0x0288d1, r:0.09, pts:[[5,2.2,0],[5,2.2,-4],[2,2.2,-4]] }},
   {{ id:'S-06', name:'Pretreated Reaction Slurry', src:'R-101', tgt:'F-101', col:0xb91c1c, r:0.15, pts:[[5,1.4,0],[9.4,1.4,0]] }},
   {{ id:'S-07', name:'Solid Filter Press Cake', src:'F-101', tgt:'Residue', col:0x78350f, r:0.15, pts:[[13,0.5,0],[13,0.5,-6]] }},
-  {{ id:'S-08', name:'Clarified Hydrolysate', src:'F-101', tgt:'E-101', col:0x00acc1, r:0.14, pts:[[15.6,2.2,0],[19.5,2.2,0],[19.5,2.2,18],[15.5,2.2,18]] }},
+  {{ id:'S-08', name:'Clarified Hydrolysate', src:'F-101', tgt:'E-101', col:0x00acc1, r:0.14, pts:[[15.6,2.2,0],[19.5,2.2,0],[19.5,4.8,9],[19.5,2.2,18],[15.5,2.2,18]] }},
   {{ id:'S-G1', name:'Fermentation CO2 Off-Gas', src:'E-101', tgt:'Vent', col:0x64748b, r:0.10, pts:[[13,7.5,18],[13,10.0,18],[10,10.0,18]] }},
   {{ id:'S-09', name:'Fermentation Broth (Beer)', src:'E-101', tgt:'S-101', col:0x16a34a, r:0.14, pts:[[10.8,2.2,18],[3,2.2,18]] }},
   {{ id:'S-11', name:'Yeast & Cell Biomass', src:'S-101', tgt:'Feedstock', col:0x78350f, r:0.12, pts:[[3,0.4,18],[3,0.4,23]] }},
@@ -1819,14 +2097,18 @@ const pipeDefs=[
   {{ id:'S-14', name:'Fuel Ethanol Product (>99%)', src:'V-101', tgt:'Storage', col:0xeab308, r:0.13, pts:[[-19,2.5,18],[-26,2.5,18]] }},
 ];
 
-const particles=[];
-const pipeMeshes=[];
+valveGate(plantGrp, -33, 2.5, 0, 0, 0, 0, 0.85);
+valveControl(plantGrp, 4.25, 8.5, 0, 0, 0, Math.PI/2, 0.8);
+valveGate(plantGrp, -16.5, 2.5, 18, 0, 0, 0, 0.7);
 
-pipeDefs.forEach(pd=>{{
-  const v3pts=pd.pts.map(p=>new THREE.Vector3(...p));
-  const curve=v3pts.length===2
-    ? new THREE.LineCurve3(v3pts[0],v3pts[1])
-    : new THREE.CatmullRomCurve3(v3pts,false,'catmullrom',0.1);
+const particles = [];
+const pipeMeshes = [];
+
+pipeDefs.forEach(function(pd) {{
+  const v3pts = pd.pts.map(function(p) {{ return new THREE.Vector3(p[0], p[1], p[2]); }});
+  const curve = v3pts.length === 2
+    ? new THREE.LineCurve3(v3pts[0], v3pts[1])
+    : new THREE.CatmullRomCurve3(v3pts, false, 'catmullrom', 0.1);
 
   const isSelInlet = (pd.tgt === selId);
   const isSelOutlet = (pd.src === selId);
@@ -1836,10 +2118,10 @@ pipeDefs.forEach(pd=>{{
   let emInt = 0.0;
   if(isStreamActive){{
     emCol = 0x22c55e; emInt = 0.95;
-  }}else if(isSelInlet){{
-    emCol = 0x00e5ff; emInt = 0.80; // Glowing Cyan for Inlets
-  }}else if(isSelOutlet){{
-    emCol = 0xffaa00; emInt = 0.80; // Glowing Amber for Outlets
+  }} else if(isSelInlet){{
+    emCol = 0x00e5ff; emInt = 0.85;
+  }} else if(isSelOutlet){{
+    emCol = 0xffaa00; emInt = 0.85;
   }}
 
   const radMult = isStreamActive ? 1.35 : ((isSelInlet || isSelOutlet) ? 1.20 : 1.0);
@@ -1852,17 +2134,16 @@ pipeDefs.forEach(pd=>{{
     side: THREE.DoubleSide
   }});
 
-  const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 28, pd.r * radMult, 12, false), tubMat);
+  const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 32, pd.r * radMult, 12, false), tubMat);
   tube.castShadow = true;
   tube.userData = {{ streamId: pd.id }};
   plantGrp.add(tube);
   pipeMeshes.push(tube);
 
-  // Flow direction arrows (small cones oriented tangentially along the pipe curve)
-  for(const tPos of [0.40, 0.75]){{
+  for(let tPos of [0.38, 0.72]){{
     const pt = curve.getPointAt(tPos);
     const tangent = curve.getTangentAt(tPos).normalize();
-    const coneGeo = new THREE.ConeGeometry(pd.r * 1.7 * radMult, pd.r * 2.8 * radMult, 12);
+    const coneGeo = new THREE.ConeGeometry(pd.r * 1.8 * radMult, pd.r * 3.0 * radMult, 12);
     const coneMat = new THREE.MeshStandardMaterial({{
       color: (isSelInlet ? 0x00e5ff : (isSelOutlet ? 0xffaa00 : pd.col)),
       emissive: emCol,
@@ -1870,27 +2151,34 @@ pipeDefs.forEach(pd=>{{
     }});
     const arrow = new THREE.Mesh(coneGeo, coneMat);
     arrow.position.copy(pt);
-    arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), tangent);
+    arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tangent);
     arrow.userData = {{ streamId: pd.id }};
     plantGrp.add(arrow);
     pipeMeshes.push(arrow);
   }}
 
-  // Animated material flow particles
-  const nP = Math.max(2, Math.floor(curve.getLength() / 2.0));
-  const partSpeed = (isSelInlet || isSelOutlet || isStreamActive) ? 0.0075 : 0.004;
-  for(let i=0;i<nP;i++){{
+  const sMeta = STREAM_DATA[pd.id];
+  const massVal = (sMeta && sMeta.flow_val) ? sMeta.flow_val : 10.0;
+  const dynamicSpeed = Math.max(0.0025, Math.min(0.016, 0.003 + Math.log10(massVal + 1) * 0.0028));
+  const nP = Math.max(2, Math.floor(curve.getLength() / 2.2));
+
+  for(let i = 0; i < nP; i++){{
     const partCol = isStreamActive ? 0x4ade80 : (isSelInlet ? 0x67e8f9 : (isSelOutlet ? 0xfde047 : 0xffffff));
     const sp = new THREE.Mesh(
       new THREE.SphereGeometry(pd.r * 1.35 * radMult, 8, 8),
       new THREE.MeshBasicMaterial({{color: partCol}})
     );
     plantGrp.add(sp);
-    particles.push({{m: sp, c: curve, t: i / nP, s: partSpeed + pd.r * 0.001}});
+    particles.push({{
+      m: sp,
+      c: curve,
+      t: i / nP,
+      s: (isSelInlet || isSelOutlet || isStreamActive) ? dynamicSpeed * 1.25 : dynamicSpeed
+    }});
   }}
 }});
 
-// ─── INTERACTIVE STREAM CLICK & HUD INSPECTOR ────────────────────────────
+// ─── INTERACTIVE EQUIPMENT & STREAM INSPECTION ──────────────────────────────
 const raycaster = new THREE.Raycaster();
 const mouse = new THREE.Vector2();
 
@@ -1903,7 +2191,8 @@ function showStreamCard(sid){{
   const details = document.getElementById('sc_details');
   if(!card || !title || !flow || !details) return;
 
-  title.innerText = 'STREAM ' + sid + ' · ' + s.name.toUpperCase();
+  title.innerHTML = '<span>🌊 STREAM ' + sid + ' · ' + s.name.toUpperCase() + '</span>' +
+    '<button onclick="window.closeScCard()" style="background:transparent;border:none;color:#94a3b8;font-size:16px;cursor:pointer;padding:0 4px">&times;</button>';
   flow.innerText = '⚡ Mass Rate: ' + s.flow_h + ' (' + s.flow_d + ')';
   details.innerHTML = '<b>Origin:</b> ' + s.src + ' → <b>Target:</b> ' + s.tgt + '<br/>' +
     '<b>Temp:</b> ' + s.temp + ' · <b>Pressure:</b> ' + s.press + ' · <b>Phase:</b> ' + s.phase + '<br/>' +
@@ -1912,137 +2201,363 @@ function showStreamCard(sid){{
   card.style.display = 'block';
 }}
 
+function showEquipmentCard(eid){{
+  const eq = EQUIPMENT_DATA[eid];
+  if(!eq) return;
+  selectedEqId = eid;
+
+  const hudTxt = document.getElementById('hudtxt');
+  if(hudTxt) hudTxt.innerText = eid + ' · ' + eq.name + ' · ' + eq.stage;
+
+  const card = document.getElementById('eq_card');
+  if(!card) return;
+
+  const inBadges = (eq.inflows && eq.inflows.length > 0)
+    ? eq.inflows.map(function(s) {{ return '<span class="sc-badge sc-in">IN: ' + s.id + ' (' + s.flow + ')</span>'; }}).join(' ')
+    : '<span style="color:#94a3b8">None</span>';
+  const outBadges = (eq.outflows && eq.outflows.length > 0)
+    ? eq.outflows.map(function(s) {{ return '<span class="sc-badge sc-out">OUT: ' + s.id + ' (' + s.flow + ')</span>'; }}).join(' ')
+    : '<span style="color:#94a3b8">None</span>';
+
+  const telemRows = (eq.telemetry && eq.telemetry.length > 0)
+    ? eq.telemetry.map(function(p) {{ return '<tr><td style="padding:2px 4px;color:#cbd5e1">' + p.Parameter + '</td><td style="padding:2px 4px;font-weight:700;color:#38bdf8">' + p.Value + '</td><td style="padding:2px 4px;color:#94a3b8">' + p.Unit + '</td></tr>'; }}).join('')
+    : '';
+
+  let cardHtml =
+    '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">' +
+      '<div>' +
+        '<div style="font-size:14px;font-weight:800;color:#f8fafc">' + (eq.icon || '⚙️') + ' ' + eid + ': ' + eq.name + '</div>' +
+        '<div style="font-size:11px;color:#94a3b8">' + eq.stage + ' · <span style="color:#4ade80;font-weight:700">● ' + eq.status + '</span></div>' +
+      '</div>' +
+      '<button onclick="window.closeEqCard()" style="background:transparent;border:none;color:#94a3b8;font-size:16px;cursor:pointer;padding:0 4px">&times;</button>' +
+    '</div>' +
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(15,23,42,0.6);padding:8px;border-radius:6px;margin-bottom:8px;font-size:11.5px">' +
+      '<div><span style="color:#94a3b8">Inflow:</span> <b>' + eq.total_in_h + '</b></div>' +
+      '<div><span style="color:#94a3b8">Outflow:</span> <b>' + eq.total_out_h + '</b></div>' +
+      '<div><span style="color:#94a3b8">Closure:</span> <b style="color:#4ade80">' + eq.closure_pct + '</b></div>' +
+      '<div><span style="color:#94a3b8">Thermal:</span> <b style="color:#f87171">' + eq.thermal_duty_kw + '</b></div>' +
+      '<div><span style="color:#94a3b8">Electrical:</span> <b style="color:#fbbf24">' + eq.electric_duty_kw + '</b></div>' +
+      '<div><span style="color:#94a3b8">Steam:</span> <b style="color:#60a5fa">' + eq.steam_h + '</b></div>' +
+    '</div>' +
+    '<div style="font-size:11px;font-weight:700;color:#cbd5e1;margin-bottom:3px">CONNECTED PROCESS STREAMS</div>' +
+    '<div style="margin-bottom:8px;display:flex;flex-wrap:wrap;gap:4px">' + inBadges + ' ' + outBadges + '</div>';
+
+  if(telemRows){{
+    cardHtml += '<div style="font-size:11px;font-weight:700;color:#cbd5e1;margin-bottom:3px">AUTHENTIC SIMULATION TELEMETRY</div>' +
+      '<table style="width:100%;font-size:10.5px;border-collapse:collapse;margin-bottom:8px"><tbody>' + telemRows + '</tbody></table>';
+  }}
+
+  cardHtml +=
+    '<div style="display:flex;gap:5px;margin-top:6px">' +
+      '<button class="cb-mini" onclick="window.focusCurrentEq()">🔍 Focus</button>' +
+      '<button class="cb-mini" onclick="window.isolateCurrentEq()">🎯 Isolate</button>' +
+      '<button class="cb-mini" onclick="window.cutawayCurrentEq()">✂️ Cutaway</button>' +
+      '<button class="cb-mini" onclick="window.solidCurrentEq()">🏢 Solid</button>' +
+    '</div>';
+
+  card.innerHTML = cardHtml;
+  card.style.display = 'block';
+  highlightEquipmentInScene(eid);
+}}
+
+function highlightEquipmentInScene(eid){{
+  Object.entries(eqObjs).forEach(function(entry) {{
+    const id = entry[0];
+    const grp = entry[1];
+    const isTarget = (id === eid);
+    grp.traverse(function(obj) {{
+      if(obj.isMesh && obj.material){{
+        if(isTarget && currentInspMode !== 'xray'){{
+          if(obj.material.emissive) obj.material.emissive.setHex(0x059669);
+          if(obj.material.emissiveIntensity !== undefined) obj.material.emissiveIntensity = 0.45;
+        }} else {{
+          if(obj.material.emissive) obj.material.emissive.setHex(0x000000);
+          if(obj.material.emissiveIntensity !== undefined) obj.material.emissiveIntensity = 0.0;
+        }}
+      }}
+    }});
+  }});
+
+  pipeMeshes.forEach(function(m) {{
+    const sMeta = STREAM_DATA[m.userData.streamId];
+    if(!sMeta || !m.material) return;
+    if(sMeta.tgt === eid){{
+      if(m.material.emissive) m.material.emissive.setHex(0x00e5ff);
+      if(m.material.emissiveIntensity !== undefined) m.material.emissiveIntensity = 0.85;
+    }} else if(sMeta.src === eid){{
+      if(m.material.emissive) m.material.emissive.setHex(0xffaa00);
+      if(m.material.emissiveIntensity !== undefined) m.material.emissiveIntensity = 0.85;
+    }} else {{
+      if(m.material.emissive) m.material.emissive.setHex(0x000000);
+      if(m.material.emissiveIntensity !== undefined) m.material.emissiveIntensity = 0.0;
+    }}
+  }});
+}}
+
 function onCanvasClick(e){{
   const rect = canvas.getBoundingClientRect();
   mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
   mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   raycaster.setFromCamera(mouse, camera);
-  const hits = raycaster.intersectObjects(pipeMeshes, false);
-  if(hits.length > 0 && hits[0].object.userData.streamId){{
-    showStreamCard(hits[0].object.userData.streamId);
+
+  const bHits = raycaster.intersectObjects(billboardSprites, false);
+  if(bHits.length > 0 && bHits[0].object.userData.eq_id){{
+    const eid = bHits[0].object.userData.eq_id;
+    showEquipmentCard(eid);
+    camPreset('focus', eid);
+    return;
+  }}
+
+  const allEqMeshes = [];
+  Object.values(eqObjs).forEach(function(g) {{
+    g.traverse(function(m) {{ if(m.isMesh) allEqMeshes.push(m); }});
+  }});
+  const eqHits = raycaster.intersectObjects(allEqMeshes, false);
+  if(eqHits.length > 0 && eqHits[0].object.userData.eq_id){{
+    showEquipmentCard(eqHits[0].object.userData.eq_id);
+    return;
+  }}
+
+  const pHits = raycaster.intersectObjects(pipeMeshes, false);
+  if(pHits.length > 0 && pHits[0].object.userData.streamId){{
+    showStreamCard(pHits[0].object.userData.streamId);
+    return;
   }}
 }}
 canvas.addEventListener('click', onCanvasClick);
+
+const hoverTip = document.getElementById('hover_tip');
+function onCanvasMouseMove(e){{
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+
+  const bHits = raycaster.intersectObjects(billboardSprites, false);
+  if(bHits.length > 0 && bHits[0].object.userData.eq_id){{
+    const eid = bHits[0].object.userData.eq_id;
+    const eq = EQUIPMENT_DATA[eid] || {{}};
+    canvas.style.cursor = 'pointer';
+    if(hoverTip){{
+      hoverTip.innerHTML = (eq.icon || '⚙️') + ' <b>' + eid + ': ' + (eq.name || '') + '</b> (Click to inspect)';
+      hoverTip.style.left = (e.clientX + 14) + 'px';
+      hoverTip.style.top = (e.clientY + 14) + 'px';
+      hoverTip.style.display = 'block';
+    }}
+    return;
+  }}
+
+  const allEqMeshes = [];
+  Object.values(eqObjs).forEach(function(g) {{
+    g.traverse(function(m) {{ if(m.isMesh) allEqMeshes.push(m); }});
+  }});
+  const eqHits = raycaster.intersectObjects(allEqMeshes, false);
+  if(eqHits.length > 0 && eqHits[0].object.userData.eq_id){{
+    const eid = eqHits[0].object.userData.eq_id;
+    const eq = EQUIPMENT_DATA[eid] || {{}};
+    canvas.style.cursor = 'pointer';
+    if(hoverTip){{
+      hoverTip.innerHTML = (eq.icon || '⚙️') + ' <b>' + eid + ': ' + (eq.name || '') + '</b> (Click to inspect)';
+      hoverTip.style.left = (e.clientX + 14) + 'px';
+      hoverTip.style.top = (e.clientY + 14) + 'px';
+      hoverTip.style.display = 'block';
+    }}
+    return;
+  }}
+
+  const pHits = raycaster.intersectObjects(pipeMeshes, false);
+  if(pHits.length > 0 && pHits[0].object.userData.streamId){{
+    const sid = pHits[0].object.userData.streamId;
+    const s = streamMeta[sid] || {{}};
+    canvas.style.cursor = 'pointer';
+    if(hoverTip){{
+      hoverTip.innerHTML = '🌊 <b>Stream ' + sid + ': ' + (s.name || '') + '</b> · ' + (s.flow_h || '');
+      hoverTip.style.left = (e.clientX + 14) + 'px';
+      hoverTip.style.top = (e.clientY + 14) + 'px';
+      hoverTip.style.display = 'block';
+    }}
+    return;
+  }}
+
+  canvas.style.cursor = 'default';
+  if(hoverTip) hoverTip.style.display = 'none';
+}}
+canvas.addEventListener('mousemove', onCanvasMouseMove);
+
 if(activeStreamId && streamMeta[activeStreamId]){{
   showStreamCard(activeStreamId);
 }}
 
-// ─── EQUIPMENT ID LABELS (small point-lights per unit) ────────────────────
-Object.entries(eqObjs).forEach(([id,grp])=>{{
-  const bbox=new THREE.Box3().setFromObject(grp);
-  const ctr=bbox.getCenter(new THREE.Vector3());
-  // Small point light centred on each unit for depth accent
-  const light=new THREE.PointLight(0x60a5fa,1.0,8);
-  light.position.copy(ctr);
-  scene.add(light);
-}});
+// ─── CAMERA POSITIONING & CINEMATIC TWEENING ────────────────────────────────
+let camTween = null;
 
-// ─── CAMERA POSITIONING ───────────────────────────────────────────────────
-// Compute the TRUE bounding-box centre of the selected equipment
-function getEqCentre(id){{
-  const grp=eqObjs[id];
-  if(!grp) return new THREE.Vector3(0,5,0);
-  const bb=new THREE.Box3().setFromObject(grp);
-  return bb.getCenter(new THREE.Vector3());
-}}
-function getEqSize(id){{
-  const grp=eqObjs[id];
-  if(!grp) return new THREE.Vector3(4,8,4);
-  const bb=new THREE.Box3().setFromObject(grp);
-  return bb.getSize(new THREE.Vector3());
+function startCamTween(targetPos, targetLookAt, durationMs=700){{
+  const startPos = camera.position.clone();
+  const startLookAt = controls.target.clone();
+  const startTime = performance.now();
+  camTween = {{
+    startPos: startPos,
+    targetPos: targetPos,
+    startLookAt: startLookAt,
+    targetLookAt: targetLookAt,
+    startTime: startTime,
+    durationMs: durationMs
+  }};
 }}
 
-function camPreset(mode){{
+function updateCamTween(now){{
+  if(!camTween) return;
+  const elapsed = now - camTween.startTime;
+  const t = Math.min(1.0, elapsed / camTween.durationMs);
+  const ease = t * t * (3 - 2 * t);
+
+  camera.position.lerpVectors(camTween.startPos, camTween.targetPos, ease);
+  controls.target.lerpVectors(camTween.startLookAt, camTween.targetLookAt, ease);
+
+  if(t >= 1.0){{
+    camera.position.copy(camTween.targetPos);
+    controls.target.copy(camTween.targetLookAt);
+    camTween = null;
+  }}
+}}
+
+function camPreset(mode, customEid){{
+  const targetEid = customEid || selectedEqId;
   camera.up.set(0, 1, 0);
+
   if(mode === 'iso'){{
-    if(isSingle && eqObjs[selId]){{
-      const bb = new THREE.Box3().setFromObject(eqObjs[selId]);
+    if(currentInspMode === 'isolated' && eqObjs[targetEid]){{
+      const bb = new THREE.Box3().setFromObject(eqObjs[targetEid]);
       const ctr = bb.getCenter(new THREE.Vector3());
       const sz = bb.getSize(new THREE.Vector3());
       const dist = Math.max(sz.x, sz.y, sz.z) * 1.55 + 5;
-      camera.position.set(ctr.x + dist * 0.65, ctr.y + dist * 0.42, ctr.z + dist * 0.9);
-      controls.target.set(ctr.x, ctr.y, ctr.z);
+      startCamTween(new THREE.Vector3(ctr.x + dist * 0.65, ctr.y + dist * 0.42, ctr.z + dist * 0.9), ctr);
     }} else {{
-      camera.position.set(28, 32, 45);
-      controls.target.set(-5, 4, 9);
+      startCamTween(new THREE.Vector3(28, 32, 45), new THREE.Vector3(-5, 4, 9));
     }}
-  }}else if(mode === 'front'){{
-    if(isSingle && eqObjs[selId]){{
-      const bb = new THREE.Box3().setFromObject(eqObjs[selId]);
+  }} else if(mode === 'front'){{
+    if(currentInspMode === 'isolated' && eqObjs[targetEid]){{
+      const bb = new THREE.Box3().setFromObject(eqObjs[targetEid]);
       const ctr = bb.getCenter(new THREE.Vector3());
       const sz = bb.getSize(new THREE.Vector3());
       const dist = Math.max(sz.x, sz.y, sz.z) * 1.6 + 5;
-      camera.position.set(ctr.x, ctr.y + sz.y * 0.1, ctr.z + dist);
-      controls.target.set(ctr.x, ctr.y, ctr.z);
+      startCamTween(new THREE.Vector3(ctr.x, ctr.y + sz.y * 0.1, ctr.z + dist), ctr);
     }} else {{
-      camera.position.set(-5, 14, 55);
-      controls.target.set(-5, 5, 9);
+      startCamTween(new THREE.Vector3(-5, 14, 55), new THREE.Vector3(-5, 5, 9));
     }}
-  }}else if(mode === 'top' || mode === 'plan'){{
-    if(isSingle && eqObjs[selId]){{
-      const bb = new THREE.Box3().setFromObject(eqObjs[selId]);
+  }} else if(mode === 'side'){{
+    startCamTween(new THREE.Vector3(45, 16, 9), new THREE.Vector3(-5, 5, 9));
+  }} else if(mode === 'top' || mode === 'plan'){{
+    if(currentInspMode === 'isolated' && eqObjs[targetEid]){{
+      const bb = new THREE.Box3().setFromObject(eqObjs[targetEid]);
       const ctr = bb.getCenter(new THREE.Vector3());
       const sz = bb.getSize(new THREE.Vector3());
       const dist = Math.max(sz.x, sz.z) * 1.8 + 6;
-      camera.position.set(ctr.x, ctr.y + dist, ctr.z + 0.01);
-      controls.target.set(ctr.x, ctr.y, ctr.z);
+      startCamTween(new THREE.Vector3(ctr.x, ctr.y + dist, ctr.z + 0.01), ctr);
     }} else {{
-      camera.position.set(-5, 75, 9.01);
-      controls.target.set(-5, 0, 9);
+      startCamTween(new THREE.Vector3(-5, 78, 9.01), new THREE.Vector3(-5, 0, 9));
     }}
-  }}else if(mode === 'sel' || mode === 'focus'){{
-    const targetObj = eqObjs[selId];
+  }} else if(mode === 'sel' || mode === 'focus'){{
+    const targetObj = eqObjs[targetEid];
     if(targetObj){{
       const bb = new THREE.Box3().setFromObject(targetObj);
       const ctr = bb.getCenter(new THREE.Vector3());
       const sz = bb.getSize(new THREE.Vector3());
       const dist = Math.max(sz.x, sz.y, sz.z) * 1.55 + 5;
-      camera.position.set(ctr.x + dist * 0.65, ctr.y + dist * 0.42, ctr.z + dist * 0.9);
-      controls.target.set(ctr.x, ctr.y, ctr.z);
-    }} else {{
-      camera.position.set(28, 32, 45);
-      controls.target.set(-5, 4, 9);
+      startCamTween(new THREE.Vector3(ctr.x + dist * 0.65, ctr.y + dist * 0.42, ctr.z + dist * 0.9), ctr);
     }}
+  }} else if(mode === 'reset'){{
+    startCamTween(new THREE.Vector3(28, 32, 45), new THREE.Vector3(-5, 4, 9));
+    applyInspectionMode('cutaway');
+    setVizMode('plant');
   }}
-  controls.update();
 }}
 window.camPreset = camPreset;
 
-// ─── VISUALIZATION MODE SWITCHER ─────────────────────────────────────────────
-function setVizMode(mode) {{
+// ─── INSPECTION MODES ENGINE ────────────────────────────────────────────────
+function applyInspectionMode(mode, customEid){{
+  currentInspMode = mode;
+  const eid = customEid || selectedEqId;
+
+  ['solid', 'cut', 'xray', 'iso'].forEach(function(m) {{
+    const btn = document.getElementById('btn-m-' + m);
+    if(btn) btn.classList.remove('active');
+  }});
+  const actKey = mode === 'cutaway' ? 'cut' : (mode === 'isolated' ? 'iso' : mode);
+  const actBtn = document.getElementById('btn-m-' + actKey);
+  if(actBtn) actBtn.classList.add('active');
+
+  Object.entries(eqObjs).forEach(function(entry) {{
+    const id = entry[0];
+    const grp = entry[1];
+    const isTarget = (id === eid);
+    grp.traverse(function(obj) {{
+      if(!obj.isMesh) return;
+      if(mode === 'isolated'){{
+        if(isTarget){{
+          obj.material = obj.userData.baseMaterial || M[id + 'col'] || M.ss316;
+          obj.material.transparent = false;
+          obj.material.opacity = 1.0;
+        }} else {{
+          obj.material.transparent = true;
+          obj.material.opacity = 0.08;
+        }}
+      }} else if(mode === 'xray'){{
+        obj.material.transparent = true;
+        obj.material.opacity = 0.28;
+      }} else if(mode === 'solid'){{
+        obj.material = obj.userData.baseMaterial || M[id + 'col'] || M.ss316;
+        obj.material.transparent = false;
+        obj.material.opacity = 1.0;
+      }} else if(mode === 'cutaway'){{
+        obj.material = obj.userData.baseMaterial || M[id + 'col'] || M.ss316;
+        obj.material.transparent = false;
+        obj.material.opacity = 1.0;
+      }}
+    }});
+  }});
+
+  if(mode === 'isolated'){{
+    camPreset('focus', eid);
+  }}
+}}
+window.applyInspectionMode = applyInspectionMode;
+
+// ─── VISUALIZATION MODES ENGINE ─────────────────────────────────────────────
+function setVizMode(mode){{
   currentVizMode = mode;
-  scene.traverse(function(obj) {{
-    if (!obj.isMesh || !obj.userData || !obj.userData.eq_id) return;
+
+  ['plant', 'mass', 'energy', 'comb'].forEach(function(m) {{
+    const btn = document.getElementById('btn-v-' + m);
+    if(btn) btn.classList.remove('active');
+  }});
+  const actKey = mode === 'combined' ? 'comb' : mode;
+  const actBtn = document.getElementById('btn-v-' + actKey);
+  if(actBtn) actBtn.classList.add('active');
+
+  scene.traverse(function(obj){{
+    if(!obj.isMesh || !obj.userData || !obj.userData.eq_id) return;
     const eid = obj.userData.eq_id;
     const mat = obj.material;
-    if (!mat) return;
-    if (mode === 'plant') {{
-      // Restore default emissive (no extra glow)
-      if (mat.emissive) mat.emissive.set(0x000000);
-      if (mat.emissiveIntensity !== undefined) mat.emissiveIntensity = 0.0;
-    }} else if (mode === 'energy' || mode === 'combined') {{
+    if(!mat) return;
+
+    if(mode === 'plant'){{
+      if(mat.emissive) mat.emissive.set(0x000000);
+      if(mat.emissiveIntensity !== undefined) mat.emissiveIntensity = 0.0;
+    }} else if(mode === 'energy' || mode === 'combined'){{
       const hexStr = EQ_ENERGY_COLORS[eid];
-      if (hexStr) {{
+      if(hexStr){{
         const r = parseInt(hexStr.slice(1,3),16)/255;
         const g = parseInt(hexStr.slice(3,5),16)/255;
         const b = parseInt(hexStr.slice(5,7),16)/255;
-        if (mat.emissive) mat.emissive.setRGB(r*0.4, g*0.4, b*0.4);
-        if (mat.emissiveIntensity !== undefined) mat.emissiveIntensity = 0.6;
+        if(mat.emissive) mat.emissive.setRGB(r*0.4, g*0.4, b*0.4);
+        if(mat.emissiveIntensity !== undefined) mat.emissiveIntensity = 0.65;
       }}
-    }} else if (mode === 'mass') {{
-      // Cyan emissive tint for mass balance mode
-      if (mat.emissive) mat.emissive.setRGB(0, 0.15, 0.25);
-      if (mat.emissiveIntensity !== undefined) mat.emissiveIntensity = 0.5;
+    }} else if(mode === 'mass'){{
+      if(mat.emissive) mat.emissive.setRGB(0, 0.15, 0.25);
+      if(mat.emissiveIntensity !== undefined) mat.emissiveIntensity = 0.55;
     }}
   }});
-  // Update legend
-  const lab = document.getElementById('eqlab');
-  if (lab) {{
-    if (mode === 'energy') lab.textContent = '⚡ Energy Balance Mode — hover equipment';
-    else if (mode === 'mass') lab.textContent = '⚖️ Mass Balance Mode';
-    else if (mode === 'combined') lab.textContent = '🔄 Combined Mass & Energy';
-    else lab.textContent = `Cutaway: {'ON' if cutaway else 'OFF'}`;
-  }}
 }}
 window.setVizMode = setVizMode;
 
@@ -2050,41 +2565,46 @@ const bIso = document.getElementById('btn-iso');
 if(bIso) bIso.addEventListener('click', function(e){{ e.preventDefault(); camPreset('iso'); }});
 const bFront = document.getElementById('btn-front');
 if(bFront) bFront.addEventListener('click', function(e){{ e.preventDefault(); camPreset('front'); }});
+const bSide = document.getElementById('btn-side');
+if(bSide) bSide.addEventListener('click', function(e){{ e.preventDefault(); camPreset('side'); }});
 const bTop = document.getElementById('btn-top');
 if(bTop) bTop.addEventListener('click', function(e){{ e.preventDefault(); camPreset('top'); }});
 const bSel = document.getElementById('btn-sel');
 if(bSel) bSel.addEventListener('click', function(e){{ e.preventDefault(); camPreset('sel'); }});
+const bReset = document.getElementById('btn-reset');
+if(bReset) bReset.addEventListener('click', function(e){{ e.preventDefault(); camPreset('reset'); }});
 
-// Initial camera
-if(isSingle){{
-  const ctr=getEqCentre(selId);
-  const sz=getEqSize(selId);
-  const dist=Math.max(sz.x,sz.y,sz.z)*1.55+5;
-  camera.position.set(ctr.x+dist*0.65, ctr.y+dist*0.42, ctr.z+dist*0.9);
+if(isSingle && eqObjs[selId]){{
+  const bb = new THREE.Box3().setFromObject(eqObjs[selId]);
+  const ctr = bb.getCenter(new THREE.Vector3());
+  const sz = bb.getSize(new THREE.Vector3());
+  const dist = Math.max(sz.x, sz.y, sz.z) * 1.55 + 5;
+  camera.position.set(ctr.x + dist * 0.65, ctr.y + dist * 0.42, ctr.z + dist * 0.9);
   controls.target.set(ctr.x, ctr.y, ctr.z);
-}}else{{
-  camera.position.set(15,34,52);
-  controls.target.set(-5,4,9);
+}} else {{
+  camera.position.set(28, 32, 45);
+  controls.target.set(-5, 4, 9);
 }}
 controls.update();
 
-// ─── RENDER LOOP ──────────────────────────────────────────────────────────
-function animate(){{
+// ─── RENDER LOOP ────────────────────────────────────────────────────────────
+function animate(time){{
   requestAnimationFrame(animate);
-  animFns.forEach(f=>{{ try{{ f(); }}catch(e){{}} }});
-  particles.forEach(p=>{{
-    p.t+=p.s; if(p.t>1) p.t=0;
+  updateCamTween(time);
+  animFns.forEach(function(f) {{ try{{ f(); }}catch(e){{}} }});
+  particles.forEach(function(p) {{
+    p.t += p.s; if(p.t > 1) p.t = 0;
     try{{ p.m.position.copy(p.c.getPointAt(p.t)); }}catch(e){{}}
   }});
   controls.update();
-  renderer.render(scene,camera);
+  renderer.render(scene, camera);
 }}
-animate();
+requestAnimationFrame(animate);
 
 function onWinResize(){{
   const nw = canvas.clientWidth || window.innerWidth || 800;
   const nh = canvas.clientHeight || window.innerHeight || 600;
-  if (nw > 0 && nh > 0) {{
+  if(nw > 0 && nh > 0){{
     camera.aspect = nw / nh;
     camera.updateProjectionMatrix();
     renderer.setSize(nw, nh);
@@ -2099,9 +2619,6 @@ setTimeout(onWinResize, 800);
 </html>"""
 
 
-# ---------------------------------------------------------------------------
-# Streamlit UI
-# ---------------------------------------------------------------------------
 def render_3d_plant_section(dm: Any = None) -> None:
     """Renders the comprehensive 3D Process Plant & Digital Twin engineering suite."""
 
@@ -2202,7 +2719,7 @@ def render_3d_plant_section(dm: Any = None) -> None:
     with col_center:
         mode_param = "single_equipment" if "Focused" in view_mode else "full_plant"
         html = build_threejs_html(selected_eq, mode_param, cutaway_toggle, selected_stream_id, dm)
-        components.html(html, height=620, scrolling=False)
+        components.html(html, height=680, scrolling=False)
         st.caption("🎮 **3D Controls:** Left-drag Rotate · Right-drag Pan · Scroll Zoom · Click any pipe for stream info · Presets top-right")
 
         # Interactive Stream Flow Badges for Active Equipment
